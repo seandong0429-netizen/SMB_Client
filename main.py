@@ -8,6 +8,7 @@ from smb.SMBConnection import SMBConnection
 from nmb.NetBIOS import NetBIOS
 import socket
 import os
+import posixpath
 import platform
 import tempfile
 import subprocess
@@ -36,9 +37,11 @@ class SMBBrowserApp:
         self.style.theme_use('clam')
         
         self.conn = None
+        self._connected_server = None
         self.current_share = None
         self.current_path = ""
         self.file_list = []
+        self._directory_request_id = 0
         
         # Selection states
         self.CHECKED = "☑"
@@ -58,6 +61,20 @@ class SMBBrowserApp:
         # Heartbeat for keeping SMB connection alive
         self._heartbeat_interval = 30000  # 30 seconds
         self._heartbeat_job = None
+        self._heartbeat_paused = False
+
+        # 自动下载任务状态（独立于手动操作的 _ui_busy）
+        self.auto_download_enabled = False
+        self.auto_download_server = None
+        self.auto_download_share = None
+        self.auto_download_path = ""
+        self.auto_download_target_dir = ""
+        self._auto_download_running = False
+        self._auto_download_generation = 0
+        self._auto_file_observations = {}
+        self._auto_pending_delete = {}
+        self._active_remote_files = set()
+        self._task_state_lock = threading.Lock()
         
         # Default download path (Desktop)
         self.download_save_path = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Desktop"))
@@ -82,6 +99,7 @@ class SMBBrowserApp:
             
         # Refresh Favorites UI after loading config
         self.refresh_favorites_ui()
+        self._update_auto_download_button()
 
     def resource_path(self, relative_path):
         """ Get absolute path to resource, works for dev and for PyInstaller """
@@ -209,6 +227,9 @@ class SMBBrowserApp:
         self.fav_btn = ttk.Button(toolbar, text="⭐ 收藏当前", state=tk.DISABLED, command=self.add_favorite)
         self.fav_btn.pack(side=tk.RIGHT, padx=5)
 
+        self.auto_download_btn = ttk.Button(toolbar, text="开启自动下载", state=tk.DISABLED, command=self.toggle_auto_download)
+        self.auto_download_btn.pack(side=tk.RIGHT, padx=5)
+
         # Favorites Frame (Target 2)
         self.fav_frame = ttk.Frame(mid_frame)
         self.fav_frame.pack(fill=tk.X, pady=(0, 5))
@@ -300,11 +321,29 @@ class SMBBrowserApp:
                     
                     # Target 2: Load favorites
                     self.favorites = config.get("favorites", {})
+
+                    # 自动下载配置与“已下载但待删除”的恢复状态
+                    self.auto_download_enabled = bool(config.get("auto_download_enabled", False))
+                    self.auto_download_server = config.get("auto_download_server")
+                    self.auto_download_share = config.get("auto_download_share")
+                    self.auto_download_path = config.get("auto_download_path", "")
+                    self.auto_download_target_dir = (
+                        config.get("auto_download_target_dir", "") or self.download_save_path.get()
+                    )
+                    pending_delete = config.get("auto_pending_delete", {})
+                    if isinstance(pending_delete, dict):
+                        self._auto_pending_delete = pending_delete
+                    # 旧配置未绑定服务器时必须重新确认，避免恢复到错误的连接上
+                    if self.auto_download_enabled and (
+                            not self.auto_download_share or not self.auto_download_server):
+                        self.auto_download_enabled = False
         except Exception as e:
             print(f"Failed to load config: {e}")
 
     def save_config(self):
         try:
+            with self._task_state_lock:
+                auto_pending_delete = dict(self._auto_pending_delete)
             config = {
                 "ip": self.server_ip.get(),
                 "port": self.port.get(),
@@ -314,7 +353,13 @@ class SMBBrowserApp:
                 # 记忆最后一次成功访问的路径，而非当前会话视图（根目录不覆盖记忆）
                 "last_share": self.last_share,
                 "last_path": self.last_path,
-                "favorites": self.favorites
+                "favorites": self.favorites,
+                "auto_download_enabled": self.auto_download_enabled,
+                "auto_download_server": self.auto_download_server,
+                "auto_download_share": self.auto_download_share,
+                "auto_download_path": self.auto_download_path,
+                "auto_download_target_dir": self.auto_download_target_dir,
+                "auto_pending_delete": auto_pending_delete
             }
             # 先写临时文件再原子替换，避免写入中断导致配置损坏
             tmp_file = self.config_file + ".tmp"
@@ -353,6 +398,7 @@ class SMBBrowserApp:
                 except Exception:
                     pass
                 self.conn = None
+            self._connected_server = None
 
     def connect(self, is_auto=False):
         # 重连前先释放旧连接，避免 socket 泄漏
@@ -367,6 +413,10 @@ class SMBBrowserApp:
             self.show_error("错误", "请输入复印机地址")
             self.update_status("就绪")
             return
+
+        if (self.auto_download_enabled
+                and self._normalize_server(self.auto_download_server) != self._normalize_server(addr_input)):
+            self._stop_auto_download("服务器地址已切换，自动下载已停止；如需继续，请重新开启并确认。")
 
         # Resolve hostname to IP if needed
         real_ip = addr_input
@@ -497,6 +547,7 @@ class SMBBrowserApp:
                 break # Break ports loop
         
         if success:
+            self._connected_server = addr_input
             # Save successful connection details
             self.save_config()
             try:
@@ -537,7 +588,9 @@ class SMBBrowserApp:
         
         if success:
              self.root.after(0, lambda: self.fav_btn.config(state=tk.NORMAL))
+             self.root.after(0, self._update_auto_download_button)
              self.schedule_heartbeat()
+             self._maybe_start_auto_download()
 
     def show_shares(self, shares):
         # 仅重置当前会话视图，不覆盖 last_share/last_path 记忆
@@ -570,8 +623,10 @@ class SMBBrowserApp:
             self.tree.insert("", "end", values=(f"{self.UNCHECKED} {share.name}", "共享文件夹", "", "文件夹"), iid=share.name)
 
     def schedule_heartbeat(self):
-        """Schedule periodic heartbeat to keep SMB connection alive."""
+        """在未暂停且已连接时安排下一次心跳。"""
         self.stop_heartbeat()
+        if self._heartbeat_paused or self.conn is None:
+            return
         self._heartbeat_job = self.root.after(self._heartbeat_interval, self._heartbeat_tick)
 
     def stop_heartbeat(self):
@@ -579,6 +634,16 @@ class SMBBrowserApp:
         if self._heartbeat_job:
             self.root.after_cancel(self._heartbeat_job)
             self._heartbeat_job = None
+
+    def pause_heartbeat(self):
+        """暂停心跳，并取消已经安排的定时器。"""
+        self._heartbeat_paused = True
+        self.stop_heartbeat()
+
+    def resume_heartbeat(self):
+        """恢复心跳；未连接时等待连接成功后启动。"""
+        self._heartbeat_paused = False
+        self.schedule_heartbeat()
 
     def _heartbeat_tick(self):
         """Perform a lightweight connection check and reschedule."""
@@ -597,8 +662,9 @@ class SMBBrowserApp:
                     self.conn.listShares()
                     files = None
             # Smart refresh: update UI incrementally if user is not busy
-            if files and not self._ui_busy:
+            if files is not None and not self._ui_busy:
                 self.root.after(0, lambda: self._smart_refresh(files))
+            self._maybe_start_auto_download()
             self.root.after(0, self.schedule_heartbeat)
         except Exception as e:
             print(f"Heartbeat connection check failed: {e}")
@@ -771,6 +837,7 @@ class SMBBrowserApp:
             subprocess.Popen(["xdg-open", path])
 
     def perform_file_open(self, filename):
+        share = self.current_share
         try:
             self.update_status(f"正在准备预览 {filename}...")
             
@@ -789,7 +856,7 @@ class SMBBrowserApp:
             # 下载文件
             with open(save_path, 'wb') as f:
                 with self.lock:
-                    self.conn.retrieveFile(self.current_share, path_to_file, f)
+                    self.conn.retrieveFile(share, path_to_file, f)
             
             self.update_status(f"正在打开 {filename}...")
             
@@ -803,6 +870,9 @@ class SMBBrowserApp:
             self.update_status("预览失败")
 
     def enter_directory(self, name):
+        if self._ui_busy:
+            self.update_status("批量操作进行中，暂不能进入目录")
+            return
         if self.current_share is None:
             self.current_share = name
             self.current_path = ""
@@ -816,15 +886,23 @@ class SMBBrowserApp:
         threading.Thread(target=self.list_files, daemon=True).start()
 
     def list_files(self, fav_name=None, is_auto_jump=False):
+        # 固定本次请求的连接和目录快照，并赋予递增代次
+        with self._task_state_lock:
+            self._directory_request_id += 1
+            request_id = self._directory_request_id
+            conn = self.conn
+            share = self.current_share
+            path = self.current_path
         try:
             with self.lock:
-                files = self.conn.listPath(self.current_share, self.current_path)
-            self.root.after(0, lambda: self.update_file_list(files))
-            # 记录最后一次成功访问的路径，用于下次启动自动进入
-            self.last_share = self.current_share
-            self.last_path = self.current_path
-            self.save_config()
+                files = conn.listPath(share, path)
+            self.root.after(
+                0,
+                lambda: self.update_file_list(files, conn, share, path, request_id)
+            )
         except Exception as e:
+            if not self._directory_request_is_current(conn, share, path, request_id):
+                return
             err_msg = str(e)
             self.show_error("列出文件错误", err_msg)
             self.update_status("列出文件失败")
@@ -842,6 +920,15 @@ class SMBBrowserApp:
                 self.update_status("路径访问受阻，正在尝试返回根列表...")
                 threading.Thread(target=self.refresh_shares, daemon=True).start()
 
+    def _directory_request_is_current(self, conn, share, path, request_id):
+        with self._task_state_lock:
+            return (
+                request_id == self._directory_request_id
+                and self.conn is conn
+                and self.current_share == share
+                and self.current_path == path
+            )
+
     def _prompt_remove_favorite(self, fav_name):
         """在主线程询问并处理可能失效的收藏路径。"""
         if messagebox.askyesno("设置提示", f"收藏路径 '{fav_name}' 可能已失效，是否从收藏夹中删除？"):
@@ -850,21 +937,29 @@ class SMBBrowserApp:
                 self.save_config()
                 self.refresh_favorites_ui()
 
-    def update_file_list(self, files):
+    def update_file_list(self, files, conn, share, path, request_id):
+        # 旧目录、旧连接或非最新请求的响应不得覆盖当前视图和路径记忆
+        if not self._directory_request_is_current(conn, share, path, request_id):
+            return
+        self.last_share = share
+        self.last_path = path
+        self.save_config()
+
         # Update breadcrumb
-        display_path = f"\\\\{self.server_ip.get()}\\{self.current_share}"
-        if self.current_path:
-             path_backslashes = self.current_path.replace('/', '\\')
+        display_path = f"\\\\{self.server_ip.get()}\\{share}"
+        if path:
+             path_backslashes = path.replace('/', '\\')
              display_path += f"\\{path_backslashes}"
         self.path_label.config(text=display_path)
 
 
+        action_state = tk.DISABLED if self._ui_busy else tk.NORMAL
         self.back_btn.config(state=tk.NORMAL)
         self.refresh_btn.config(state=tk.NORMAL)
-        self.btn_delete.config(state=tk.NORMAL)
-        self.btn_download.config(state=tk.NORMAL)
-        self.btn_down_del.config(state=tk.NORMAL)
-        self.btn_select_all.config(state=tk.NORMAL, text=f"{self.UNCHECKED} 全选")
+        self.btn_delete.config(state=action_state)
+        self.btn_download.config(state=action_state)
+        self.btn_down_del.config(state=action_state)
+        self.btn_select_all.config(state=action_state, text=f"{self.UNCHECKED} 全选")
         self._is_all_selected = False
         
         for item in self.tree.get_children():
@@ -891,6 +986,9 @@ class SMBBrowserApp:
             self.tree.insert("", "end", values=(f"{self.UNCHECKED} {f.filename}", size, time_str, ftype))
 
     def go_back(self):
+        if self._ui_busy:
+            self.update_status("批量操作进行中，暂不能返回")
+            return
         if not self.current_share:
             return
             
@@ -926,6 +1024,364 @@ class SMBBrowserApp:
         else:
             self.update_status(f"正在刷新...")
             threading.Thread(target=self.list_files, daemon=True).start()
+
+    def _normalize_server(self, server):
+        return str(server or "").strip().casefold()
+
+    def _stop_auto_download(self, warning=None):
+        """停止任务并使旧代次失效；待删除记录保留且按服务器隔离。"""
+        self.auto_download_enabled = False
+        with self._task_state_lock:
+            self._auto_download_generation += 1
+            self._auto_file_observations.clear()
+        self._update_auto_download_button()
+        self.save_config()
+        self.update_status(warning or "自动下载已停止")
+        if warning:
+            self.root.after(
+                0, lambda msg=warning: messagebox.showwarning("自动下载已停止", msg))
+
+    def _update_auto_download_button(self):
+        """根据连接和开关状态更新自动下载按钮。"""
+        text = "停止自动下载" if self.auto_download_enabled else "开启自动下载"
+        state = tk.NORMAL if self.auto_download_enabled or self.conn is not None else tk.DISABLED
+        self.auto_download_btn.config(text=text, state=state)
+
+    def toggle_auto_download(self):
+        """开启或停止固定目录的自动下载并删除。"""
+        if self.auto_download_enabled:
+            self._stop_auto_download()
+            return
+
+        if self.conn is None:
+            messagebox.showwarning("提示", "请先连接到复印机")
+            return
+        if not self.current_share:
+            messagebox.showwarning("提示", "请先进入需要自动下载的目录")
+            return
+
+        target_dir = self.download_save_path.get().strip()
+        if not target_dir:
+            messagebox.showwarning("提示", "请先选择下载保存位置")
+            return
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+        except Exception as e:
+            messagebox.showerror("错误", f"无法创建下载目录: {target_dir}\n{e}")
+            return
+
+        watch_display = self.current_share + (f"/{self.current_path}" if self.current_path else "")
+        if not messagebox.askyesno(
+            "开启自动下载",
+            f"将自动下载以下目录中的已有及新增文件，并在校验成功后删除服务器原文件：\n\n"
+            f"监控目录：{watch_display}\n保存位置：{target_dir}\n\n是否开启？"
+        ):
+            return
+
+        self.auto_download_server = self._connected_server or self.server_ip.get().strip()
+        self.auto_download_share = self.current_share
+        self.auto_download_path = self.current_path
+        self.auto_download_target_dir = target_dir
+        self.auto_download_enabled = True
+        with self._task_state_lock:
+            self._auto_download_generation += 1
+            self._auto_file_observations.clear()
+        self._update_auto_download_button()
+        self.save_config()
+        self.update_status(f"自动下载监控中: {watch_display}")
+        self._maybe_start_auto_download()
+
+    def _remote_file_key(self, share, remote_path):
+        # 统一斜杠并消解相对路径，避免同一文件以不同写法绕过冲突检查
+        normalized_path = posixpath.normpath(
+            "/" + str(remote_path or "").replace('\\', '/')).lstrip('/')
+        if normalized_path == ".":
+            normalized_path = ""
+        return f"{str(share or '').strip().casefold()}::{normalized_path}"
+
+    def _remote_keys_conflict(self, first, second):
+        """相同路径或任意一方为另一方父目录时都视为冲突。"""
+        first_share, first_path = first.split("::", 1)
+        second_share, second_path = second.split("::", 1)
+        if first_share != second_share:
+            return False
+        first_parts = [part for part in first_path.split('/') if part]
+        second_parts = [part for part in second_path.split('/') if part]
+        common_length = min(len(first_parts), len(second_parts))
+        return first_parts[:common_length] == second_parts[:common_length]
+
+    def _claim_remote_file(self, share, remote_path):
+        """认领远端路径，阻止文件及递归目录任务交叉处理。"""
+        key = self._remote_file_key(share, remote_path)
+        with self._task_state_lock:
+            if any(self._remote_keys_conflict(key, active) for active in self._active_remote_files):
+                return False
+            self._active_remote_files.add(key)
+            return True
+
+    def _release_remote_file(self, share, remote_path):
+        key = self._remote_file_key(share, remote_path)
+        with self._task_state_lock:
+            self._active_remote_files.discard(key)
+
+    def _maybe_start_auto_download(self):
+        """仅在连接仍属于任务绑定的服务器时启动后台扫描。"""
+        conn = self.conn
+        server = self._connected_server
+        if (not self.auto_download_enabled or not self.auto_download_share or conn is None
+                or not server
+                or self._normalize_server(self.auto_download_server) != self._normalize_server(server)):
+            return
+        with self._task_state_lock:
+            if self._auto_download_running or not self.auto_download_enabled:
+                return
+            generation = self._auto_download_generation
+            self._auto_download_running = True
+        threading.Thread(
+            target=self._auto_download_worker,
+            args=(conn, server, generation),
+            daemon=True
+        ).start()
+
+    def _auto_task_is_current(self, conn, generation, server):
+        """旧连接、旧代次或其他服务器的任务均不得继续操作。"""
+        with self._task_state_lock:
+            return (
+                self.auto_download_enabled
+                and generation == self._auto_download_generation
+                and self.conn is conn
+                and self._normalize_server(self._connected_server) == self._normalize_server(server)
+                and self._normalize_server(self.auto_download_server) == self._normalize_server(server)
+            )
+
+    def _auto_file_signature(self, entry):
+        return (
+            int(entry.file_size),
+            float(getattr(entry, "last_write_time", 0) or 0)
+        )
+
+    def _pending_delete_is_valid(self, pending, signature, server):
+        """确认服务器、远端版本和本地文件均仍匹配。"""
+        if self._normalize_server(pending.get("server")) != self._normalize_server(server):
+            return False
+        if pending.get("size") != signature[0] or pending.get("mtime") != signature[1]:
+            return False
+        local_path = pending.get("local_path", "")
+        try:
+            return bool(local_path) and os.path.isfile(local_path) and os.path.getsize(local_path) == signature[0]
+        except OSError:
+            return False
+
+    def _unique_local_path(self, target_dir, filename):
+        """本地同名文件不覆盖，必要时添加时间戳和序号。"""
+        filename = os.path.basename(filename)
+        candidate = os.path.join(target_dir, filename)
+        if not os.path.exists(candidate):
+            return candidate
+
+        stem, ext = os.path.splitext(filename)
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        index = 1
+        while True:
+            suffix = f"_{timestamp}" if index == 1 else f"_{timestamp}_{index}"
+            candidate = os.path.join(target_dir, f"{stem}{suffix}{ext}")
+            if not os.path.exists(candidate):
+                return candidate
+            index += 1
+
+    def _auto_download_worker(self, conn, server, generation):
+        """使用启动时的连接与代次扫描固定监控目录。"""
+        try:
+            if not self._auto_task_is_current(conn, generation, server):
+                return
+
+            share = self.auto_download_share
+            watch_path = self.auto_download_path
+            target_dir = self.auto_download_target_dir
+            try:
+                os.makedirs(target_dir, exist_ok=True)
+                with self.lock:
+                    entries = conn.listPath(share, watch_path)
+            except Exception as e:
+                print(f"Auto download scan failed: {e}")
+                self.update_status("自动下载检查失败，稍后重试")
+                return
+
+            # 网络等待期间可能已停止、重开或切换连接，旧响应直接丢弃
+            if not self._auto_task_is_current(conn, generation, server):
+                return
+
+            current = {}
+            for entry in entries:
+                if entry.filename in [".", ".."] or entry.isDirectory:
+                    continue
+                filename = os.path.basename(entry.filename)
+                if not filename:
+                    continue
+                remote_path = f"{watch_path}/{filename}" if watch_path else filename
+                key = self._remote_file_key(share, remote_path)
+                current[key] = (entry, remote_path)
+
+            pending_changed = False
+            with self._task_state_lock:
+                # 待删除记录按服务器和监控目录隔离，本地文件不受影响
+                for key, record in list(self._auto_pending_delete.items()):
+                    if (self._normalize_server(record.get("server")) == self._normalize_server(server)
+                            and record.get("share") == share
+                            and record.get("watch_path") == watch_path
+                            and key not in current):
+                        del self._auto_pending_delete[key]
+                        pending_changed = True
+                for key in list(self._auto_file_observations):
+                    if key not in current:
+                        del self._auto_file_observations[key]
+
+            now = datetime.datetime.now().timestamp()
+            ready = []
+            for key, (entry, remote_path) in current.items():
+                signature = self._auto_file_signature(entry)
+                with self._task_state_lock:
+                    pending = self._auto_pending_delete.get(key)
+
+                pending_only = False
+                if pending:
+                    if self._pending_delete_is_valid(pending, signature, server):
+                        pending_only = True
+                    else:
+                        # 本地文件已不存在或远端已换成新版本，按新文件重新处理
+                        with self._task_state_lock:
+                            self._auto_pending_delete.pop(key, None)
+                        pending_changed = True
+
+                if not pending_only:
+                    with self._task_state_lock:
+                        previous = self._auto_file_observations.get(key)
+                        self._auto_file_observations[key] = signature
+                    modified_time = signature[1]
+                    is_stable = previous == signature or (modified_time and now - modified_time >= 60)
+                    if not is_stable:
+                        continue
+
+                ready.append((key, entry, remote_path, pending_only))
+
+            if pending_changed:
+                self.root.after(0, self.save_config)
+
+            processed_count = 0
+            for key, entry, remote_path, pending_only in ready:
+                if not self._auto_task_is_current(conn, generation, server):
+                    break
+                if self._auto_process_file(
+                        conn, generation, server, share, watch_path, target_dir,
+                        key, entry, remote_path, pending_only):
+                    processed_count += 1
+
+            # 仅当前任务可以触发目录刷新，避免旧任务覆盖新视图
+            if (processed_count and self._auto_task_is_current(conn, generation, server)
+                    and self.current_share == share and self.current_path == watch_path):
+                self.list_files()
+        except Exception as e:
+            print(f"Auto download worker failed: {e}")
+            self.update_status("自动下载失败，稍后重试")
+        finally:
+            with self._task_state_lock:
+                self._auto_download_running = False
+                generation_changed = generation != self._auto_download_generation
+            # 快速停止再开启时，旧 worker 退出后立即接力新代次
+            if generation_changed:
+                self._maybe_start_auto_download()
+
+    def _auto_process_file(self, conn, generation, server, share, watch_path,
+                           target_dir, key, entry, remote_path, pending_only):
+        """原子下载并校验单个文件，复核签名后才删除远端原文件。"""
+        filename = os.path.basename(remote_path)
+        if not self._auto_task_is_current(conn, generation, server):
+            return False
+        if not self._claim_remote_file(share, remote_path):
+            return False
+
+        try:
+            signature = self._auto_file_signature(entry)
+            local_path = None
+            if pending_only:
+                with self._task_state_lock:
+                    pending = self._auto_pending_delete.get(key)
+                if pending and self._pending_delete_is_valid(pending, signature, server):
+                    local_path = pending["local_path"]
+                else:
+                    pending_only = False
+
+            if not pending_only:
+                local_path = self._unique_local_path(target_dir, filename)
+                temp_path = local_path + ".part"
+                try:
+                    self.update_status(f"自动下载: {filename}")
+                    with open(temp_path, "wb") as f:
+                        with self.lock:
+                            conn.retrieveFile(share, remote_path, f)
+                    actual_size = os.path.getsize(temp_path)
+                    if actual_size != signature[0]:
+                        raise IOError(f"文件大小不一致，预期 {signature[0]}，实际 {actual_size}")
+                    if not self._auto_task_is_current(conn, generation, server):
+                        raise RuntimeError("自动下载任务已停止或连接已切换")
+                    os.replace(temp_path, local_path)
+                except Exception:
+                    try:
+                        if os.path.exists(temp_path):
+                            os.remove(temp_path)
+                    except OSError:
+                        pass
+                    raise
+
+            try:
+                with self.lock:
+                    # 连接、代次和服务器检查与后续 SMB 调用使用同一固定连接
+                    if not self._auto_task_is_current(conn, generation, server):
+                        self.update_status(f"任务已切换，本地及服务器文件均已保留: {filename}")
+                        return False
+                    latest_entry = conn.getAttributes(share, remote_path)
+                    if self._auto_file_signature(latest_entry) != signature:
+                        # 下载后远端又发生变化：保留本地和远端文件，绝不删除新版本
+                        with self._task_state_lock:
+                            removed_pending = self._auto_pending_delete.pop(key, None) is not None
+                            self._auto_file_observations.pop(key, None)
+                        if removed_pending:
+                            self.root.after(0, self.save_config)
+                        self.update_status(f"远端文件已变化，未删除；本地文件已保留: {filename}")
+                        return False
+                    if not self._auto_task_is_current(conn, generation, server):
+                        self.update_status(f"任务已切换，本地及服务器文件均已保留: {filename}")
+                        return False
+                    conn.deleteFiles(share, remote_path)
+            except Exception as delete_error:
+                with self._task_state_lock:
+                    self._auto_pending_delete[key] = {
+                        "server": server,
+                        "share": share,
+                        "watch_path": watch_path,
+                        "remote_path": remote_path,
+                        "size": signature[0],
+                        "mtime": signature[1],
+                        "local_path": local_path
+                    }
+                self.root.after(0, self.save_config)
+                print(f"Auto delete failed for {remote_path}: {delete_error}")
+                self.update_status(f"已下载 {filename}，服务器删除失败，稍后重试")
+                return False
+
+            with self._task_state_lock:
+                removed_pending = self._auto_pending_delete.pop(key, None) is not None
+                self._auto_file_observations.pop(key, None)
+            if removed_pending:
+                self.root.after(0, self.save_config)
+            self.update_status(f"自动处理完成: {filename}")
+            return True
+        except Exception as e:
+            print(f"Auto download failed for {remote_path}: {e}")
+            self.update_status(f"自动下载失败，稍后重试: {filename}")
+            return False
+        finally:
+            self._release_remote_file(share, remote_path)
 
     def _enter_busy(self):
         """进入批量操作状态：标记忙碌并禁用操作按钮。"""
@@ -1009,31 +1465,41 @@ class SMBBrowserApp:
         success_count = 0
         total = len(files)
         errors = []
+        share = self.current_share
+        base_path = self.current_path
 
         for index, filename in enumerate(files, 1):
+            claimed = False
             try:
                 self.update_status(f"正在删除 ({index}/{total}): {filename}...")
                 path_to_file = filename
-                if self.current_path:
-                    path_to_file = f"{self.current_path}/{filename}"
+                if base_path:
+                    path_to_file = f"{base_path}/{filename}"
+                if not self._claim_remote_file(share, path_to_file):
+                    errors.append(f"{filename}: 正在由其他任务处理，已跳过")
+                    continue
+                claimed = True
                 
                 is_directory = False
                 try:
                     with self.lock:
-                        attr = self.conn.getAttributes(self.current_share, path_to_file)
+                        attr = self.conn.getAttributes(share, path_to_file)
                         is_directory = attr.isDirectory
                 except Exception as e:
                     print(f"Warning: cannot get attributes for {path_to_file}: {e}")
 
                 if is_directory:
-                    self.delete_directory_recursive(self.current_share, path_to_file)
+                    self.delete_directory_recursive(share, path_to_file)
                 else:
                     with self.lock:
-                        self.conn.deleteFiles(self.current_share, path_to_file)
+                        self.conn.deleteFiles(share, path_to_file)
                 
                 success_count += 1
             except Exception as e:
                 errors.append(f"{filename}: {str(e)}")
+            finally:
+                if claimed:
+                    self._release_remote_file(share, path_to_file)
         
         self.update_status(f"删除完成。成功: {success_count}/{total}")
         
@@ -1093,6 +1559,9 @@ class SMBBrowserApp:
             btn.bind("<Button-3>", lambda e, n=name: self.delete_favorite(n)) # Win/Linux
             
     def go_to_favorite(self, data, name):
+        if self._ui_busy:
+            self.update_status("批量操作进行中，暂不能跳转收藏目录")
+            return
         if not self.conn:
             messagebox.showwarning("提示", "请先连接到复印机")
             return
@@ -1110,39 +1579,42 @@ class SMBBrowserApp:
                 self.refresh_favorites_ui()
 
     def perform_download_single(self, filename, target_dir, delete_after):
+        share = self.current_share
+        path_to_file = f"{self.current_path}/{filename}" if self.current_path else filename
+        claimed = False
         try:
             self.update_status(f"正在下载 {filename}...")
-            path_to_file = filename
-            if self.current_path:
-                path_to_file = f"{self.current_path}/{filename}"
-            
+            if not self._claim_remote_file(share, path_to_file):
+                raise RuntimeError("该文件正在由其他任务处理，请稍后重试")
+            claimed = True
+
             save_path = os.path.join(target_dir, filename)
             
             is_directory = False
             try:
                 with self.lock:
-                    attr = self.conn.getAttributes(self.current_share, path_to_file)
+                    attr = self.conn.getAttributes(share, path_to_file)
                     is_directory = attr.isDirectory
             except Exception as e:
                 print(f"Warning: cannot get attributes for {path_to_file}: {e}")
 
             if is_directory:
-                self.download_directory_recursive(self.current_share, path_to_file, save_path)
+                self.download_directory_recursive(share, path_to_file, save_path)
             else:
                 with open(save_path, 'wb') as f:
                     with self.lock:
-                        self.conn.retrieveFile(self.current_share, path_to_file, f)
+                        self.conn.retrieveFile(share, path_to_file, f)
             
             msg = f"下载完成: {save_path}"
             if delete_after:
                 if is_directory:
                     self.update_status(f"下载完成，正在删除文件夹 {filename}...")
-                    self.delete_directory_recursive(self.current_share, path_to_file)
+                    self.delete_directory_recursive(share, path_to_file)
                     msg += "\n并已成功从服务器删除文件夹。"
                 else:
                     self.update_status(f"下载完成，正在删除 {filename}...")
                     with self.lock:
-                        self.conn.deleteFiles(self.current_share, path_to_file)
+                        self.conn.deleteFiles(share, path_to_file)
                     msg += "\n并已成功从服务器删除。"
                 self.list_files()
             
@@ -1151,6 +1623,9 @@ class SMBBrowserApp:
         except Exception as e:
             self.show_error("操作错误", str(e))
             self.update_status("操作失败")
+        finally:
+            if claimed:
+                self._release_remote_file(share, path_to_file)
         self._ui_busy = False
 
     def download_directory_recursive(self, share, remote_path, local_path):
@@ -1203,41 +1678,51 @@ class SMBBrowserApp:
         success_count = 0
         total = len(files)
         errors = []
+        share = self.current_share
+        base_path = self.current_path
 
         for index, filename in enumerate(files, 1):
+            claimed = False
             try:
                 self.update_status(f"正在处理 ({index}/{total}): {filename}...")
                 path_to_file = filename
-                if self.current_path:
-                    path_to_file = f"{self.current_path}/{filename}"
-                
+                if base_path:
+                    path_to_file = f"{base_path}/{filename}"
+                if not self._claim_remote_file(share, path_to_file):
+                    errors.append(f"{filename}: 正在由其他任务处理，已跳过")
+                    continue
+                claimed = True
+
                 save_path = os.path.join(target_dir, filename)
 
                 is_directory = False
                 try:
                     with self.lock:
-                        attr = self.conn.getAttributes(self.current_share, path_to_file)
+                        attr = self.conn.getAttributes(share, path_to_file)
                         is_directory = attr.isDirectory
                 except Exception as e:
                     print(f"Warning: cannot get attributes for {path_to_file}: {e}")
 
                 if is_directory:
-                    self.download_directory_recursive(self.current_share, path_to_file, save_path)
+                    self.download_directory_recursive(share, path_to_file, save_path)
                 else:
                     with open(save_path, 'wb') as f:
                         with self.lock:
-                            self.conn.retrieveFile(self.current_share, path_to_file, f)
+                            self.conn.retrieveFile(share, path_to_file, f)
                 
                 if delete_after:
                      if is_directory:
-                         self.delete_directory_recursive(self.current_share, path_to_file)
+                         self.delete_directory_recursive(share, path_to_file)
                      else:
                         with self.lock:
-                            self.conn.deleteFiles(self.current_share, path_to_file)
+                            self.conn.deleteFiles(share, path_to_file)
                 
                 success_count += 1
             except Exception as e:
                 errors.append(f"{filename}: {str(e)}")
+            finally:
+                if claimed:
+                    self._release_remote_file(share, path_to_file)
 
         status_msg = f"批量处理完成。成功: {success_count}/{total}"
         if errors:
@@ -1256,7 +1741,7 @@ class SMBBrowserApp:
         self._ui_busy = False
 
     def on_closing(self):
-        self.stop_heartbeat()
+        self.pause_heartbeat()
         self.minimize_to_tray()
 
     def minimize_to_tray(self):
@@ -1285,10 +1770,15 @@ class SMBBrowserApp:
 
     def show_window(self, icon, item):
         self.icon.stop()
-        self.root.after(0, self.root.deiconify)
+        self.root.after(0, self._restore_window)
+
+    def _restore_window(self):
+        """在主线程恢复窗口并重启心跳。"""
+        self.root.deiconify()
+        self.resume_heartbeat()
 
     def quit_window(self, icon, item):
-        self.stop_heartbeat()
+        self.pause_heartbeat()
         self.close_connection()
         self.icon.stop()
         self.save_config() # Save one last time
