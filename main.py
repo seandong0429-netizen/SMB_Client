@@ -283,7 +283,7 @@ class SMBBrowserApp:
     def load_config(self):
         try:
             if os.path.exists(self.config_file):
-                with open(self.config_file, 'r') as f:
+                with open(self.config_file, 'r', encoding='utf-8') as f:
                     config = json.load(f)
                     self.server_ip.set(config.get("ip", ""))
                     self.port.set(config.get("port", "445"))
@@ -311,12 +311,16 @@ class SMBBrowserApp:
                 "user": self.username.get(),
                 "password": self.password.get(),
                 "download_path": self.download_save_path.get(),
-                "last_share": self.current_share,
-                "last_path": self.current_path,
+                # 记忆最后一次成功访问的路径，而非当前会话视图（根目录不覆盖记忆）
+                "last_share": self.last_share,
+                "last_path": self.last_path,
                 "favorites": self.favorites
             }
-            with open(self.config_file, 'w') as f:
-                json.dump(config, f)
+            # 先写临时文件再原子替换，避免写入中断导致配置损坏
+            tmp_file = self.config_file + ".tmp"
+            with open(tmp_file, 'w', encoding='utf-8') as f:
+                json.dump(config, f, ensure_ascii=False)
+            os.replace(tmp_file, self.config_file)
         except Exception as e:
             print(f"Failed to save config: {e}")
 
@@ -327,11 +331,33 @@ class SMBBrowserApp:
         self.root.after(0, lambda: messagebox.showerror(title, msg))
 
     def start_connect_thread(self, is_auto=False):
+        # 连接前先停止心跳，避免与连接过程并发访问连接对象
+        self.stop_heartbeat()
         self.connect_btn.config(state=tk.DISABLED)
         self.update_status("正在连接...")
-        threading.Thread(target=self.connect, kwargs={'is_auto': is_auto}, daemon=True).start()
+        threading.Thread(target=self._connect_and_restore, kwargs={'is_auto': is_auto}, daemon=True).start()
+
+    def _connect_and_restore(self, is_auto=False):
+        """执行连接，并确保无论成功失败都恢复连接按钮状态。"""
+        try:
+            self.connect(is_auto=is_auto)
+        finally:
+            self.root.after(0, lambda: self.connect_btn.config(state=tk.NORMAL))
+
+    def close_connection(self):
+        """关闭当前 SMB 连接（可重复调用）。"""
+        with self.lock:
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
 
     def connect(self, is_auto=False):
+        # 重连前先释放旧连接，避免 socket 泄漏
+        self.close_connection()
+
         addr_input = self.server_ip.get().strip()
         user_port_str = self.port.get().strip()
         user = self.username.get().strip()
@@ -340,7 +366,6 @@ class SMBBrowserApp:
         if not addr_input:
             self.show_error("错误", "请输入复印机地址")
             self.update_status("就绪")
-            self.root.after(0, lambda: self.connect_btn.config(state=tk.NORMAL))
             return
 
         # Resolve hostname to IP if needed
@@ -361,7 +386,16 @@ class SMBBrowserApp:
 
         ports_to_try = []
         if user_port_str:
-            p = int(user_port_str)
+            try:
+                p = int(user_port_str)
+            except ValueError:
+                self.show_error("错误", f"端口号必须是整数: {user_port_str}")
+                self.update_status("就绪")
+                return
+            if not (1 <= p <= 65535):
+                self.show_error("错误", f"端口号超出范围(1-65535): {p}")
+                self.update_status("就绪")
+                return
             ports_to_try.append(p)
             # If user left it as default 445, also try 139 as fallback
             if p == 445:
@@ -444,12 +478,12 @@ class SMBBrowserApp:
                             break # Break profiles loop
                         else:
                             errors[f"{port}-{r_name}-{p_desc}"] = "认证失败"
+                            self.close_connection()
                     except Exception as e:
                         err_str = str(e)
                         errors[f"{port}-{r_name}-{p_desc}"] = err_str
                         print(f"Failed on port {port} name {r_name} profile {p_desc}: {e}")
-                        with self.lock:
-                            self.conn = None
+                        self.close_connection()
                         
                         # Network level errors mean we shouldn't retry authentication combos
                         err_lower = err_str.lower()
@@ -499,18 +533,16 @@ class SMBBrowserApp:
             else:
                 self.show_error("连接错误", f"无法连接到 {real_ip}.\n\n错误详情:\n{error_details}")
             self.update_status("连接失败")
-            self.conn = None
+            self.close_connection()
         
-        self.root.after(0, lambda: self.connect_btn.config(state=tk.NORMAL))
         if success:
              self.root.after(0, lambda: self.fav_btn.config(state=tk.NORMAL))
              self.schedule_heartbeat()
 
     def show_shares(self, shares):
+        # 仅重置当前会话视图，不覆盖 last_share/last_path 记忆
         self.current_share = None
         self.current_path = ""
-        # Update path memory to root
-        self.save_config()
         
         self.path_label.config(text=f"\\\\{self.server_ip.get()}")
         self.back_btn.config(state=tk.DISABLED)
@@ -728,6 +760,16 @@ class SMBBrowserApp:
     def open_file(self, filename):
         threading.Thread(target=self.perform_file_open, args=(filename,), daemon=True).start()
 
+    def _open_local_file(self, path):
+        """跨平台调用系统默认程序打开本地文件。"""
+        system = platform.system()
+        if system == "Windows":
+            os.startfile(path)
+        elif system == "Darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+
     def perform_file_open(self, filename):
         try:
             self.update_status(f"正在准备预览 {filename}...")
@@ -751,8 +793,8 @@ class SMBBrowserApp:
             
             self.update_status(f"正在打开 {filename}...")
             
-            # Windows 下打开文件
-            os.startfile(save_path)
+            # 跨平台打开文件
+            self._open_local_file(save_path)
                 
             self.update_status(f"已打开 {filename}")
             
@@ -778,7 +820,9 @@ class SMBBrowserApp:
             with self.lock:
                 files = self.conn.listPath(self.current_share, self.current_path)
             self.root.after(0, lambda: self.update_file_list(files))
-            # NOTE: Persistent current path for next startup
+            # 记录最后一次成功访问的路径，用于下次启动自动进入
+            self.last_share = self.current_share
+            self.last_path = self.current_path
             self.save_config()
         except Exception as e:
             err_msg = str(e)
@@ -791,15 +835,20 @@ class SMBBrowserApp:
                     # Specific check if it's likely a path error before asking for deletion
                     is_path_error = any(kw in err_msg.lower() for kw in ["not found", "no such", "path", "invalid"])
                     if is_path_error:
-                        if messagebox.askyesno("设置提示", f"收藏路径 '{fav_name}' 可能已失效，是否从收藏夹中删除？"):
-                            if fav_name in self.favorites:
-                                del self.favorites[fav_name]
-                                self.save_config()
-                                self.refresh_favorites_ui()
+                        # 弹窗必须在主线程执行，这里只做调度
+                        self.root.after(0, lambda n=fav_name: self._prompt_remove_favorite(n))
                 
                 # Always return to root for jumps to avoid stuck UI
                 self.update_status("路径访问受阻，正在尝试返回根列表...")
                 threading.Thread(target=self.refresh_shares, daemon=True).start()
+
+    def _prompt_remove_favorite(self, fav_name):
+        """在主线程询问并处理可能失效的收藏路径。"""
+        if messagebox.askyesno("设置提示", f"收藏路径 '{fav_name}' 可能已失效，是否从收藏夹中删除？"):
+            if fav_name in self.favorites:
+                del self.favorites[fav_name]
+                self.save_config()
+                self.refresh_favorites_ui()
 
     def update_file_list(self, files):
         # Update breadcrumb
@@ -878,11 +927,27 @@ class SMBBrowserApp:
             self.update_status(f"正在刷新...")
             threading.Thread(target=self.list_files, daemon=True).start()
 
-    def execute_action(self, mode):
-        selected_items = self.tree.selection()
-        if not selected_items:
-            return
+    def _enter_busy(self):
+        """进入批量操作状态：标记忙碌并禁用操作按钮。"""
+        self._ui_busy = True
+        for btn in (self.btn_delete, self.btn_download, self.btn_down_del, self.btn_select_all):
+            btn.config(state=tk.DISABLED)
 
+    def _exit_busy(self):
+        """退出批量操作状态：在主线程恢复按钮。"""
+        self._ui_busy = False
+        for btn in (self.btn_delete, self.btn_download, self.btn_down_del, self.btn_select_all):
+            btn.config(state=tk.NORMAL)
+
+    def _run_busy_task(self, func, *args):
+        """在工作线程执行批量任务，无论成功失败都恢复 UI 状态。"""
+        try:
+            func(*args)
+        finally:
+            self.root.after(0, self._exit_busy)
+
+    def execute_action(self, mode):
+        # 动作只依据勾选状态，不再依赖行选中（全选按钮不会产生 selection）
         # mode passed as argument
         
         # 收集所有打勾的文件
@@ -907,8 +972,8 @@ class SMBBrowserApp:
         if mode == "仅删除":
             if not messagebox.askyesno("确认删除", f"确定要永久删除选中的 {len(files_to_process)} 个文件/文件夹吗？\n此操作不可恢复！"):
                 return
-            self._ui_busy = True
-            threading.Thread(target=self.perform_delete_only, args=(files_to_process,), daemon=True).start()
+            self._enter_busy()
+            threading.Thread(target=self._run_busy_task, args=(self.perform_delete_only, files_to_process), daemon=True).start()
             return
 
         # 下载模式 (仅下载 或 下载并删除)
@@ -933,12 +998,12 @@ class SMBBrowserApp:
         # 如果只包含一个文件
         if len(files_to_process) == 1:
             filename = files_to_process[0]
-            self._ui_busy = True
-            threading.Thread(target=self.perform_download_single, args=(filename, target_dir, delete_after), daemon=True).start()
+            self._enter_busy()
+            threading.Thread(target=self._run_busy_task, args=(self.perform_download_single, filename, target_dir, delete_after), daemon=True).start()
         else:
             # 批量操作
-            self._ui_busy = True
-            threading.Thread(target=self.perform_download_batch, args=(files_to_process, target_dir, delete_after), daemon=True).start()
+            self._enter_busy()
+            threading.Thread(target=self._run_busy_task, args=(self.perform_download_batch, files_to_process, target_dir, delete_after), daemon=True).start()
 
     def perform_delete_only(self, files):
         success_count = 0
@@ -1224,6 +1289,7 @@ class SMBBrowserApp:
 
     def quit_window(self, icon, item):
         self.stop_heartbeat()
+        self.close_connection()
         self.icon.stop()
         self.save_config() # Save one last time
         self.root.after(0, self.root.destroy)
