@@ -20,7 +20,7 @@ import json
 from PIL import Image
 import pystray
 import autostart
- 
+
  # Branding Configuration
 APP_TITLE = "科恒办公扫描客户端"
 APP_VERSION = "1.3"
@@ -32,33 +32,33 @@ class SMBBrowserApp:
         self.root = root
         self.root.title(f"{APP_TITLE} {APP_VERSION}")
         self.root.geometry("800x600")
-        
+       
         # Style
         self.style = ttk.Style()
         self.style.theme_use('clam')
-        
+       
         self.conn = None
         self._connected_server = None
         self.current_share = None
         self.current_path = ""
         self.file_list = []
         self._directory_request_id = 0
-        
+       
         # Selection states
         self.CHECKED = "☑"
         self.UNCHECKED = "☐"
         self._is_all_selected = False
         self._ui_busy = False  # True during batch ops to avoid interrupting user
-        
+       
         # Config path in user home directory
         self.config_dir = os.path.join(os.path.expanduser("~"), ".yunkai_smb_client")
         if not os.path.exists(self.config_dir):
             os.makedirs(self.config_dir)
         self.config_file = os.path.join(self.config_dir, "config.json")
-        
+       
         # For thread safety in UI updates
         self.lock = threading.RLock()
-        
+       
         # Heartbeat for keeping SMB connection alive
         self._heartbeat_interval = 30000  # 30 seconds
         self._heartbeat_job = None
@@ -533,27 +533,34 @@ class SMBBrowserApp:
                         self.update_status(f"正在尝试 {real_ip}:{port} [{r_name}] - {p_desc}...")
                         
                         is_direct = (port == 445)
-                        with self.lock:
-                            self.conn = SMBConnection(
-                                p_user, 
-                                password, 
-                                client_name, 
-                                r_name, 
-                                use_ntlm_v2=p_ntlmv2,
-                                sign_options=p_sign,
-                                is_direct_tcp=is_direct
-                            )
-                        
-                        if self.conn.connect(real_ip, port, timeout=5):
+                        # 先 connect 成功再赋值 self.conn，
+                        # 避免心跳线程拿到半初始化（未 connect）的 conn
+                        new_conn = SMBConnection(
+                            p_user,
+                            password,
+                            client_name,
+                            r_name,
+                            use_ntlm_v2=p_ntlmv2,
+                            sign_options=p_sign,
+                            is_direct_tcp=is_direct
+                        )
+
+                        if new_conn.connect(real_ip, port, timeout=5):
+                            with self.lock:
+                                self.conn = new_conn
                             success = True
                             port_success = True
                             self.update_status(f"已连接到 {real_ip} 端口 {port}")
-                            
+
                             # Update the UI port to show what actually worked
                             self.root.after(0, lambda p=port: self.port.set(str(p)))
                             break # Break profiles loop
                         else:
                             errors[f"{port}-{r_name}-{p_desc}"] = "认证失败"
+                            try:
+                                new_conn.close()
+                            except Exception:
+                                pass
                             self.close_connection()
                     except Exception as e:
                         err_str = str(e)
@@ -619,6 +626,9 @@ class SMBBrowserApp:
              self._maybe_start_auto_download()
 
     def show_shares(self, shares):
+        # 批量操作期间不得重置按钮和清空树，避免打断用户操作
+        if self._ui_busy:
+            return
         # 仅重置当前会话视图，不覆盖 last_share/last_path 记忆
         self.current_share = None
         self.current_path = ""
