@@ -22,8 +22,8 @@ import pystray
 import autostart
 
  # Branding Configuration
-APP_TITLE = "科恒办公扫描客户端"
-APP_VERSION = "1.3"
+APP_TITLE = "云铠办公扫描客户端"
+APP_VERSION = "1.4"
 APP_ICON_NAME = "keheng.ico"
 COMPANY_NAME = "科恒办公"
 
