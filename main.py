@@ -62,6 +62,7 @@ class SMBBrowserApp:
         self._heartbeat_interval = 30000  # 30 seconds
         self._heartbeat_job = None
         self._heartbeat_paused = False
+        self._window_hidden = False  # 窗口是否隐藏到托盘（心跳+自动下载继续运行，仅跳过UI刷新）
 
         # 自动下载任务状态（独立于手动操作的 _ui_busy）
         self.auto_download_enabled = False
@@ -661,8 +662,8 @@ class SMBBrowserApp:
                 else:
                     self.conn.listShares()
                     files = None
-            # Smart refresh: update UI incrementally if user is not busy
-            if files is not None and not self._ui_busy:
+            # Smart refresh: update UI incrementally if user is not busy and window is visible
+            if files is not None and not self._ui_busy and not self._window_hidden:
                 self.root.after(0, lambda: self._smart_refresh(files))
             self._maybe_start_auto_download()
             self.root.after(0, self.schedule_heartbeat)
@@ -1741,7 +1742,8 @@ class SMBBrowserApp:
         self._ui_busy = False
 
     def on_closing(self):
-        self.pause_heartbeat()
+        # 最小化到托盘 ≠ 退出，心跳和自动下载必须继续运行
+        self._window_hidden = True
         self.minimize_to_tray()
 
     def minimize_to_tray(self):
@@ -1773,9 +1775,11 @@ class SMBBrowserApp:
         self.root.after(0, self._restore_window)
 
     def _restore_window(self):
-        """在主线程恢复窗口并重启心跳。"""
+        """在主线程恢复窗口；心跳一直在跑，确保UI刷新恢复。"""
         self.root.deiconify()
-        self.resume_heartbeat()
+        self._window_hidden = False
+        # 保险起见：如果心跳因任何原因停了（比如连接断开重连后），重新安排
+        self.schedule_heartbeat()
 
     def quit_window(self, icon, item):
         self.pause_heartbeat()
