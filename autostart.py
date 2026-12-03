@@ -76,7 +76,8 @@ if platform.system() == "Windows":
 
     def _reg_delete(h, value_name):
         res = advapi32.RegDeleteValueW(h, value_name)
-        if res != 0 and ctypes.get_last_error() != ERROR_FILE_NOT_FOUND:
+        # 返回值为 0 表示成功，ERROR_FILE_NOT_FOUND 表示键不存在（静默成功）
+        if res not in (0, ERROR_FILE_NOT_FOUND):
             raise OSError(f"RegDeleteValueW failed (error {res})")
 
     def enable_autostart(exe_path):
@@ -166,12 +167,13 @@ elif platform.system() == "Darwin":
         if not os.path.exists(_LA_PLIST):
             return False, None
         try:
-            with open(_LA_PLIST, 'r', encoding='utf-8') as f:
-                content = f.read()
-            # 从 plist 里简单提取 ProgramArguments 里的第一个路径字符串
-            import re
-            m = re.search(r'<string>([^<]*)</string>', content)
-            return True, m.group(1) if m else None
+            import plistlib
+            with open(_LA_PLIST, 'rb') as f:
+                plist = plistlib.load(f)
+            args = plist.get("ProgramArguments", [])
+            if args:
+                return True, args[0]
+            return True, None
         except OSError:
             return False, None
 

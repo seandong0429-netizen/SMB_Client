@@ -1558,7 +1558,6 @@ class SMBBrowserApp:
             self.root.after(0, lambda: messagebox.showwarning("删除报告", report))
         else:
              self.root.after(0, lambda: messagebox.showinfo("成功", f"成功删除 {success_count} 个文件。"))
-        self._ui_busy = False
 
     # --- Favorites Logic ---
     
@@ -1816,6 +1815,8 @@ class SMBBrowserApp:
             print(f"Notification failed: {e}")
 
     def show_window(self, icon, item):
+        if not hasattr(self, 'icon') or self.icon is None:
+            return
         self.icon.stop()
         self.root.after(0, self._restore_window)
 
@@ -1827,6 +1828,13 @@ class SMBBrowserApp:
         self.schedule_heartbeat()
 
     def quit_window(self, icon, item):
+        if not hasattr(self, 'icon') or self.icon is None:
+            # icon 未就绪时仍需正确关闭
+            self.pause_heartbeat()
+            self.close_connection()
+            self.save_config()
+            self.root.destroy()
+            return
         self.pause_heartbeat()
         self.close_connection()
         self.icon.stop()
