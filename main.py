@@ -19,6 +19,7 @@ import sys
 import json
 from PIL import Image
 import pystray
+import autostart
  
  # Branding Configuration
 APP_TITLE = "科恒办公扫描客户端"
@@ -79,6 +80,9 @@ class SMBBrowserApp:
         
         # Default download path (Desktop)
         self.download_save_path = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Desktop"))
+
+        # 开机自启开关（运行时状态，load_config 会覆盖）
+        self.auto_startup_enabled = False
         
         # Path Memory Variables
         self.last_share = None
@@ -101,6 +105,15 @@ class SMBBrowserApp:
         # Refresh Favorites UI after loading config
         self.refresh_favorites_ui()
         self._update_auto_download_button()
+
+        # 开机自启：同步 UI 状态 + 自修复路径
+        self.auto_startup_var.set(self.auto_startup_enabled)
+        try:
+            if autostart.repair_autostart_path(sys.executable):
+                # 路径被修正了，可能是改名/升级导致的
+                print("Autostart path repaired")
+        except Exception as e:
+            print(f"Autostart repair failed: {e}")
 
     def resource_path(self, relative_path):
         """ Get absolute path to resource, works for dev and for PyInstaller """
@@ -231,6 +244,14 @@ class SMBBrowserApp:
         self.auto_download_btn = ttk.Button(toolbar, text="开启自动下载", state=tk.DISABLED, command=self.toggle_auto_download)
         self.auto_download_btn.pack(side=tk.RIGHT, padx=5)
 
+        # 开机自启勾选框
+        self.auto_startup_var = tk.BooleanVar(value=False)
+        self.auto_startup_cb = ttk.Checkbutton(
+            toolbar, text="开机自启", variable=self.auto_startup_var,
+            command=self.toggle_auto_startup
+        )
+        self.auto_startup_cb.pack(side=tk.RIGHT, padx=5)
+
         # Favorites Frame (Target 2)
         self.fav_frame = ttk.Frame(mid_frame)
         self.fav_frame.pack(fill=tk.X, pady=(0, 5))
@@ -338,6 +359,9 @@ class SMBBrowserApp:
                     if self.auto_download_enabled and (
                             not self.auto_download_share or not self.auto_download_server):
                         self.auto_download_enabled = False
+
+                    # 开机自启设置
+                    self.auto_startup_enabled = bool(config.get("auto_startup_enabled", False))
         except Exception as e:
             print(f"Failed to load config: {e}")
 
@@ -360,7 +384,8 @@ class SMBBrowserApp:
                 "auto_download_share": self.auto_download_share,
                 "auto_download_path": self.auto_download_path,
                 "auto_download_target_dir": self.auto_download_target_dir,
-                "auto_pending_delete": auto_pending_delete
+                "auto_pending_delete": auto_pending_delete,
+                "auto_startup_enabled": self.auto_startup_enabled
             }
             # 先写临时文件再原子替换，避免写入中断导致配置损坏
             tmp_file = self.config_file + ".tmp"
@@ -1091,6 +1116,26 @@ class SMBBrowserApp:
         self.save_config()
         self.update_status(f"自动下载监控中: {watch_display}")
         self._maybe_start_auto_download()
+
+    def toggle_auto_startup(self):
+        """切换开机自启开关，通过 autostart 模块操作系统机制。"""
+        want_enable = self.auto_startup_var.get()
+        exe_path = sys.executable
+        try:
+            if want_enable:
+                autostart.enable_autostart(exe_path)
+                self.auto_startup_enabled = True
+                self.update_status("已开启开机自启")
+            else:
+                autostart.disable_autostart()
+                self.auto_startup_enabled = False
+                self.update_status("已关闭开机自启")
+        except OSError as e:
+            messagebox.showerror("错误", f"设置开机自启失败：\n{e}")
+            # 回滚 UI 勾选框状态
+            self.auto_startup_var.set(self.auto_startup_enabled)
+            return
+        self.save_config()
 
     def _remote_file_key(self, share, remote_path):
         # 统一斜杠并消解相对路径，避免同一文件以不同写法绕过冲突检查
