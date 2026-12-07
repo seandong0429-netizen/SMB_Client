@@ -124,13 +124,16 @@ if platform.system() == "Windows":
         """
         应用启动时调用：如果注册表中的路径和当前 exe 不一致，
         自动修正（应对升级/改名后路径变化的情况）。
+        同时修复：旧版本写入的"不含引号的空格路径"——注册表值应该和
+        apply_quotes(exe_path) 一致，而不是仅路径去引号后相同。
         返回 True 表示修正了路径，False 表示不需要修正。
         """
         enabled, current = is_autostart_enabled()
         if enabled:
-            # 注册表值可能带引号（含空格路径），比对时去掉
-            normalized_current = current.strip('"') if current else None
-            if normalized_current != exe_path:
+            # 注册表值应该等于 apply_quotes(exe_path) —— 这样无论旧版
+            # 是多写了引号、少写了引号、还是路径不同，都能一次性修正。
+            expected = apply_quotes(exe_path)
+            if current != expected:
                 enable_autostart(exe_path)
                 return True
         return False
