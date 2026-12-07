@@ -65,11 +65,12 @@ if platform.system() == "Windows":
         return buf.value
 
     def _reg_set(h, value_name, value_str):
+        # REG_SZ 要求数据以 null (wchar_t '\0') 结尾，长度参数必须包含它
         data = ctypes.create_unicode_buffer(value_str)
         res = advapi32.RegSetValueExW(
             h, value_name, 0, REG_SZ,
             ctypes.cast(data, ctypes.c_byte_p),
-            ctypes.sizeof(data) - 2  # 去掉末尾 '\x00\x00'
+            ctypes.sizeof(data)  # 包含末尾 '\x00\x00'
         )
         if res != 0:
             raise OSError(f"RegSetValueExW failed (error {res})")
@@ -81,10 +82,19 @@ if platform.system() == "Windows":
             raise OSError(f"RegDeleteValueW failed (error {res})")
 
     def enable_autostart(exe_path):
-        """把 exe_path 写入 HKCU\\Run 注册表，登录时自动启动。"""
+        """把 exe_path 写入 HKCU\\Run 注册表，登录时自动启动。
+
+        Windows Run 值通过 Shell 解析命令行：空格会分割参数。
+        因此路径含空格时必须用双引号包裹，且只在必要时添加（避免影响无空格路径）。
+        """
+        # 只在路径含空格且尚未带引号时才加引号
+        if ' ' in exe_path and not (exe_path.startswith('"') and exe_path.endswith('"')):
+            value = f'"{exe_path}"'
+        else:
+            value = exe_path
         h = _reg_open(HKEY_CURRENT_USER, _RUN_REG_PATH, KEY_WRITE)
         try:
-            _reg_set(h, APP_ID, exe_path)
+            _reg_set(h, APP_ID, value)
         finally:
             _reg_close(h)
 
@@ -117,9 +127,12 @@ if platform.system() == "Windows":
         返回 True 表示修正了路径，False 表示不需要修正。
         """
         enabled, current = is_autostart_enabled()
-        if enabled and current != exe_path:
-            enable_autostart(exe_path)
-            return True
+        if enabled:
+            # 注册表值可能带引号（含空格路径），比对时去掉
+            normalized_current = current.strip('"') if current else None
+            if normalized_current != exe_path:
+                enable_autostart(exe_path)
+                return True
         return False
 
     # Windows 注册表路径
